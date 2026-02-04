@@ -1,0 +1,122 @@
+#!/usr/bin/env sh
+#
+# Convert Route 53 JSON record data into a BIND-style zone file
+#
+# Usage:
+#   route53-json-to-bind [--include-soa-ns] [--warn-alias] <zone-id | records.json> > zonefile
+#
+
+set -eu
+
+INCLUDE_SOA_NS=0
+WARN_ALIAS=0
+
+usage() {
+  cat <<'EOF' >&2
+Usage:
+  route53-json-to-bind [options] <hosted-zone-id | records.json> > zonefile
+
+Options:
+  --include-soa-ns   Include SOA and NS records (default: omit)
+  --warn-alias       Warn if Route 53 ALIAS records are present
+EOF
+  exit 2
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Error: required command not found: $1" >&2
+    exit 1
+  }
+}
+
+# Parse options
+while [ "${1-}" ]; do
+  case "$1" in
+    --include-soa-ns)
+      INCLUDE_SOA_NS=1
+      shift
+      ;;
+    --warn-alias)
+      WARN_ALIAS=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "Error: unknown option: $1" >&2
+      usage
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+[ "${1-}" ] || usage
+INPUT="$1"
+
+require_cmd jq
+
+# Fetch JSON (file or AWS)
+if [ -f "$INPUT" ]; then
+  JSON="$(cat "$INPUT")"
+else
+  require_cmd aws
+  JSON="$(aws route53 list-resource-record-sets --hosted-zone-id "$INPUT" --output json)"
+fi
+
+# Optional ALIAS warning
+if [ "$WARN_ALIAS" -eq 1 ]; then
+  ALIAS_COUNT="$(printf '%s' "$JSON" | jq '
+    [.ResourceRecordSets[] | select(.AliasTarget?)] | length
+  ')"
+
+  if [ "$ALIAS_COUNT" -gt 0 ]; then
+    echo "⚠️  WARNING: $ALIAS_COUNT Route 53 ALIAS record(s) detected:" >&2
+    printf '%s\n' "$JSON" | jq -r '
+      .ResourceRecordSets[]
+      | select(.AliasTarget?)
+      | "  - \(.Name) → \(.AliasTarget.DNSName)"
+    ' >&2
+    echo "    These are AWS-specific and must be recreated manually in Cloudflare." >&2
+  fi
+fi
+
+# jq filter
+if [ "$INCLUDE_SOA_NS" -eq 1 ]; then
+  JQ_FILTER='
+    .ResourceRecordSets[]
+    | .ResourceRecords[]? as $rr
+    | "\(.Name)\t\(.TTL // 300)\tIN\t\(.Type)\t\(
+        $rr.Value
+        | if test("^\"") then .
+          elif test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$") then .
+          elif test("\\.$") then .
+          else . + "."
+        end
+      )"
+  '
+else
+  JQ_FILTER='
+    .ResourceRecordSets[]
+    | select(.Type != "NS" and .Type != "SOA")
+    | .ResourceRecords[]? as $rr
+    | "\(.Name)\t\(.TTL // 300)\tIN\t\(.Type)\t\(
+        $rr.Value
+        | if test("^\"") then .
+          elif test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$") then .
+          elif test("\\.$") then .
+          else . + "."
+        end
+      )"
+  '
+fi
+
+printf '%s\n' "$JSON" | jq -r "$JQ_FILTER"
+
