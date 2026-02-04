@@ -1,4 +1,4 @@
-i# route53-json-to-bind
+# route53-json-to-bind
 
 A small, deliberately boring shell script that converts **AWS Route 53 DNS records** into a **BIND-style zone file** suitable for import into other DNS providers (most notably Cloudflare).
 
